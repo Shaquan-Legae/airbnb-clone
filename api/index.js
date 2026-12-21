@@ -147,12 +147,31 @@ app.get("/test", (req, res) => {
   });
 });
 
-app.post("/upload-by-link", async (req, res) => {
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+app.post("/upload-by-link", authMiddleware, requireHost, async (req, res) => {
   try {
     const { link } = req.body;
 
     if (!link) {
       return res.status(400).json({ error: "Link parameter is required" });
+    }
+
+    let parsedLink;
+    try {
+      parsedLink = new URL(link);
+    } catch {
+      return res.status(400).json({ error: "Link must be a valid URL" });
+    }
+
+    if (!["http:", "https:"].includes(parsedLink.protocol)) {
+      return res.status(400).json({ error: "Link must use http or https" });
     }
 
     const newName = Date.now() + ".jpg";
@@ -178,15 +197,38 @@ app.post("/upload-by-link", async (req, res) => {
 });
 
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
-const photosMiddleware = multer({ dest: uploadsDir });
+const photosMiddleware = multer({
+  dest: uploadsDir,
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: 100 },
+  fileFilter: (req, file, cb) => {
+    if (ALLOWED_IMAGE_TYPES[file.mimetype]) {
+      return cb(null, true);
+    }
+    const error = new Error("Only JPEG, PNG, WebP and GIF images are allowed");
+    error.status = 400;
+    cb(error);
+  },
+});
 
-app.post("/upload", photosMiddleware.array("photos", 100), (req, res) => {
+function handlePhotoUpload(req, res, next) {
+  photosMiddleware.array("photos", 100)(req, res, (error) => {
+    if (!error) {
+      return next();
+    }
+    const tooLarge = error.code === "LIMIT_FILE_SIZE";
+    return res.status(tooLarge ? 413 : 400).json({
+      error: tooLarge ? "Each image must be 10 MB or smaller" : error.message,
+    });
+  });
+}
+
+app.post("/upload", authMiddleware, requireHost, handlePhotoUpload, (req, res) => {
   const uploadedFiles = [];
 
-  for (let i = 0; i < req.files.length; i++) {
-    const { path: tempPath, originalname } = req.files[i];
+  for (let i = 0; i < (req.files || []).length; i++) {
+    const { path: tempPath, mimetype } = req.files[i];
 
-    const ext = originalname.split(".").pop();
+    const ext = ALLOWED_IMAGE_TYPES[mimetype];
     const newPath = tempPath + "." + ext;
 
     fs.renameSync(tempPath, newPath);
